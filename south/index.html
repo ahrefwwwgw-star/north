@@ -178,7 +178,7 @@
     // ==========================================
     const SUPABASE_URL = 'https://zmpdkrenhkkklpdzidsr.supabase.co';
     const SUPABASE_ANON_KEY = 'sb_publishable_GxAg9kYupXy2RKPLi5N3ng_BE64y_Sg';
-    const VAPID_PUBLIC_KEY = 'BF9VDgSGfo3cHvbrBZLg3dnPyOjaEoI3_XoOdJJDBD9VP6bLcUmOAmHEUxsgKz4Rrp_6cMMrfwuGcVClx62Ax_c';
+    const VAPID_PUBLIC_KEY = 'YOUR_VAPID_PUBLIC_KEY';
 
     // ★手動でメンテナンス画面に切り替えたいときは true に変更
     const IS_MAINTENANCE = false;
@@ -269,6 +269,15 @@
       return Uint8Array.from([...raw].map(c => c.charCodeAt(0)));
     }
 
+    async function saveSubscriptionToDB(sub) {
+      const json = sub.toJSON();
+      return await sb.rpc('register_push_subscription', {
+        p_endpoint: json.endpoint,
+        p_p256dh: json.keys.p256dh,
+        p_auth: json.keys.auth
+      });
+    }
+
     // PWA（ホーム画面から起動）のときだけプッシュ通知ボタンを出す
     async function initPushUI() {
       const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
@@ -282,7 +291,11 @@
         const reg = await navigator.serviceWorker.ready;
         const existingSub = await reg.pushManager.getSubscription();
         if (Notification.permission === 'granted' && existingSub) {
-          pushEnableBtn.textContent = '📲 プッシュ通知ON済';
+          // 転生直後でも自動で新アカウントに紐づけ直す
+          const { error } = await saveSubscriptionToDB(existingSub);
+          if (!error) {
+            pushEnableBtn.textContent = '📲 プッシュ通知ON済';
+          }
         }
       } catch (e) {
         console.error('SW登録エラー:', e);
@@ -313,14 +326,7 @@
           });
         }
 
-        const json = sub.toJSON();
-        const { error } = await sb.from('push_subscriptions').upsert({
-          user_id: currentUser.id,
-          endpoint: json.endpoint,
-          p256dh: json.keys.p256dh,
-          auth: json.keys.auth
-        }, { onConflict: 'endpoint' });
-
+        const { error } = await saveSubscriptionToDB(sub);
         if (error) {
           if (isMaintenanceError(error)) {
             enterMaintenanceMode(MAINTENANCE_MESSAGE);
@@ -1173,6 +1179,17 @@
 
     reincarnateBtn.addEventListener('click', async () => {
       reincarnateBtn.disabled = true;
+      try {
+        if ('serviceWorker' in navigator) {
+          const reg = await navigator.serviceWorker.getRegistration();
+          const sub = await reg?.pushManager?.getSubscription();
+          if (sub) {
+            await sb.from('push_subscriptions').delete().eq('endpoint', sub.endpoint);
+          }
+        }
+      } catch (e) {
+        console.error(e);
+      }
       await sb.auth.signOut();
       location.hash = '';
       location.reload();
