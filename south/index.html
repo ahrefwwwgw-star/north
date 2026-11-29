@@ -3,6 +3,9 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="SOUTH">
+  <link rel="manifest" href="manifest.json">
   <title>ＳＯＵＴＨ</title>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <style>
@@ -69,6 +72,29 @@
       font-size: small;
       color: #666666;
     }
+    #notif-panel {
+      display: none;
+      background: #ffffff;
+      border: 2px solid #666666;
+      padding: 8px;
+      margin: 8px 0;
+      font-size: small;
+    }
+    #toast-box {
+      position: fixed;
+      right: 10px;
+      bottom: 10px;
+      z-index: 9999;
+      max-width: 300px;
+    }
+    .toast-item {
+      background: #ffffcc;
+      border: 2px solid #333333;
+      padding: 8px 10px;
+      margin-top: 6px;
+      font-size: small;
+      box-shadow: 2px 2px 0 #999999;
+    }
   </style>
 </head>
 <body bgcolor="#eeeeee" text="#000000">
@@ -96,6 +122,13 @@
 
   <!-- ログイン情報 -->
   <div id="me-bar">接続中...</div>
+
+  <!-- 通知ボタン＆一覧 -->
+  <div id="notif-controls" style="margin-top: 6px; display: none;">
+    <button type="button" id="notif-toggle-btn">🔔 通知 (0)</button>
+    <button type="button" id="push-enable-btn" style="display: none;">📲 プッシュ通知ON</button>
+  </div>
+  <div id="notif-panel"></div>
 
   <!-- メンテナンス中に表示されるエリア（凍結パネル風） -->
   <div id="maintenance-panel" style="display: none; border: 3px solid #cc6600; background: #fff3cd; padding: 10px; margin: 10px 0;">
@@ -136,16 +169,20 @@
   <div id="feed">読み込み中...</div>
   <div id="feed-status"></div>
 
+  <!-- ブラウザ内トースト通知 -->
+  <div id="toast-box"></div>
+
   <script>
     // ==========================================
-    // ★ここを自分のSupabaseのURLとAnon Keyに書き換えてね
+    // ★ここを自分の設定値に書き換えてね
     // ==========================================
     const SUPABASE_URL = 'https://zmpdkrenhkkklpdzidsr.supabase.co';
     const SUPABASE_ANON_KEY = 'sb_publishable_GxAg9kYupXy2RKPLi5N3ng_BE64y_Sg';
+    const VAPID_PUBLIC_KEY = 'YOUR_VAPID_PUBLIC_KEY';
 
     // ★手動でメンテナンス画面に切り替えたいときは true に変更
     const IS_MAINTENANCE = false;
-    const MAINTENANCE_MESSAGE = 'メンテナンスを実施しています。再開までしばらくお待ちください。';
+    const MAINTENANCE_MESSAGE = '緊急メンテナンスを実施しています。再開までしばらくお待ちください。';
 
     const PAGE_SIZE = 30;
     const sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
@@ -157,6 +194,7 @@
     let repostedPostIds = new Set();
     let userCache = new Map();
     let postCache = new Map();
+    let notificationsList = [];
     let activeRoute = { type: 'feed', userId: null };
     let composeTarget = null;
     let maintenanceActive = IS_MAINTENANCE;
@@ -168,6 +206,11 @@
     let routeToken = 0;
 
     const meBar = document.getElementById('me-bar');
+    const notifControls = document.getElementById('notif-controls');
+    const notifToggleBtn = document.getElementById('notif-toggle-btn');
+    const pushEnableBtn = document.getElementById('push-enable-btn');
+    const notifPanel = document.getElementById('notif-panel');
+    const toastBox = document.getElementById('toast-box');
     const maintenancePanel = document.getElementById('maintenance-panel');
     const maintenanceReason = document.getElementById('maintenance-reason');
     const maintenanceReloadBtn = document.getElementById('maintenance-reload-btn');
@@ -210,6 +253,151 @@
         msg.includes('failed to fetch')
       );
     }
+
+    function showToast(msg) {
+      const div = document.createElement('div');
+      div.className = 'toast-item';
+      div.textContent = msg;
+      toastBox.appendChild(div);
+      setTimeout(() => div.remove(), 5000);
+    }
+
+    function urlBase64ToUint8Array(base64String) {
+      const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+      const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+      const raw = atob(base64);
+      return Uint8Array.from([...raw].map(c => c.charCodeAt(0)));
+    }
+
+    // PWA（ホーム画面から起動）のときだけプッシュ通知ボタンを出す
+    async function initPushUI() {
+      const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+      if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
+      if (!isStandalone) return; // PCブラウザ等でもテストしたい場合はこの行をコメントアウト
+
+      try {
+        await navigator.serviceWorker.register('./sw.js');
+        pushEnableBtn.style.display = 'inline-block';
+
+        const reg = await navigator.serviceWorker.ready;
+        const existingSub = await reg.pushManager.getSubscription();
+        if (Notification.permission === 'granted' && existingSub) {
+          pushEnableBtn.textContent = '📲 プッシュ通知ON済';
+        }
+      } catch (e) {
+        console.error('SW登録エラー:', e);
+      }
+    }
+
+    pushEnableBtn.addEventListener('click', async () => {
+      if (maintenanceActive) return alert('現在メンテナンス中のため操作できません。');
+      if (!VAPID_PUBLIC_KEY || VAPID_PUBLIC_KEY === 'YOUR_VAPID_PUBLIC_KEY') {
+        return alert('VAPID公開鍵が設定されていません。');
+      }
+
+      pushEnableBtn.disabled = true;
+      try {
+        const perm = await Notification.requestPermission();
+        if (perm !== 'granted') {
+          alert('通知が許可されませんでした。');
+          pushEnableBtn.disabled = false;
+          return;
+        }
+
+        const reg = await navigator.serviceWorker.ready;
+        let sub = await reg.pushManager.getSubscription();
+        if (!sub) {
+          sub = await reg.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: urlBase64ToUint8Array(VAPID_PUBLIC_KEY)
+          });
+        }
+
+        const json = sub.toJSON();
+        const { error } = await sb.from('push_subscriptions').upsert({
+          user_id: currentUser.id,
+          endpoint: json.endpoint,
+          p256dh: json.keys.p256dh,
+          auth: json.keys.auth
+        }, { onConflict: 'endpoint' });
+
+        if (error) {
+          if (isMaintenanceError(error)) {
+            enterMaintenanceMode(MAINTENANCE_MESSAGE);
+          } else {
+            alert('プッシュ登録エラー: ' + error.message);
+          }
+          pushEnableBtn.disabled = false;
+          return;
+        }
+
+        pushEnableBtn.textContent = '📲 プッシュ通知ON済';
+        showToast('プッシュ通知を有効にしました！');
+      } catch (e) {
+        alert('プッシュ登録エラー: ' + e.message);
+      }
+      pushEnableBtn.disabled = false;
+    });
+
+    async function fetchNotifications() {
+      const { data } = await sb
+        .from('notifications')
+        .select('*')
+        .eq('user_id', currentUser.id)
+        .order('created_at', { ascending: false })
+        .limit(30);
+      notificationsList = data || [];
+      notifControls.style.display = 'block';
+      renderNotifications();
+    }
+
+    function renderNotifications() {
+      const unread = notificationsList.filter(n => !n.is_read).length;
+      notifToggleBtn.textContent = `🔔 通知 (${unread})`;
+
+      notifPanel.innerHTML = '';
+      if (notificationsList.length === 0) {
+        notifPanel.textContent = '通知はまだありません。';
+        return;
+      }
+
+      const markBtn = document.createElement('button');
+      markBtn.type = 'button';
+      markBtn.textContent = 'すべて既読にする';
+      markBtn.disabled = unread === 0 || maintenanceActive;
+      markBtn.onclick = async () => {
+        if (maintenanceActive) return;
+        markBtn.disabled = true;
+        const { error } = await sb
+          .from('notifications')
+          .update({ is_read: true })
+          .eq('user_id', currentUser.id)
+          .eq('is_read', false);
+
+        if (error) {
+          if (isMaintenanceError(error)) enterMaintenanceMode(MAINTENANCE_MESSAGE);
+          markBtn.disabled = false;
+          return;
+        }
+        notificationsList.forEach(n => n.is_read = true);
+        renderNotifications();
+      };
+      notifPanel.appendChild(markBtn);
+      notifPanel.appendChild(document.createElement('hr'));
+
+      notificationsList.forEach(n => {
+        const row = document.createElement('div');
+        row.style.marginBottom = '6px';
+        row.style.fontWeight = n.is_read ? 'normal' : 'bold';
+        row.textContent = `${n.is_read ? '' : '【未読】'}${n.message} (${new Date(n.created_at).toLocaleString()})`;
+        notifPanel.appendChild(row);
+      });
+    }
+
+    notifToggleBtn.addEventListener('click', () => {
+      const isHidden = notifPanel.style.display === 'none' || notifPanel.style.display === '';
+      notifPanel.style.display = isHidden ? 'block' : 'none';
+    });
 
     function createBadgeEl(isFrozen, isLarge = false) {
       if (isFrozen) {
@@ -357,8 +545,14 @@
         await fetchMyProfile();
         if (maintenanceActive) return;
 
-        await Promise.all([fetchBlocks(), fetchMyBads(), fetchMyReposts()]);
+        await Promise.all([
+          fetchBlocks(),
+          fetchMyBads(),
+          fetchMyReposts(),
+          fetchNotifications()
+        ]);
 
+        initPushUI();
         setupRealtime();
         scrollObserver.observe(feedStatus);
         window.addEventListener('hashchange', handleRoute);
@@ -529,7 +723,6 @@
 
       const { data: posts, error } = await query;
 
-      // 読み込み中に別ページへ移動していたら破棄
       if (token !== routeToken) {
         isLoadingMore = false;
         return;
@@ -625,7 +818,6 @@
 
       userCache.set(user.id, user);
 
-      // ユーザーの総投稿数と総悪いね数を集計用に取得
       const { data: allStats } = await sb
         .from('posts')
         .select('bad_count, repost_of_id')
@@ -1016,6 +1208,15 @@
           currentProfile = payload.new;
           userCache.set(currentProfile.id, currentProfile);
           renderMeBar();
+        })
+        .subscribe();
+
+      sb.channel('public:notifications')
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'notifications', filter: `user_id=eq.${currentUser.id}` }, (payload) => {
+          const n = payload.new;
+          notificationsList.unshift(n);
+          renderNotifications();
+          showToast(n.message);
         })
         .subscribe();
     }
